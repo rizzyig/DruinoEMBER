@@ -360,3 +360,21 @@ See the repository's license information for usage and redistribution terms.
 
 *16 MHz. 2 KB RAM. A world to explore.*
 Yes, I admit that AI has been used in this project, and I believe that it is for the good of it.
+## Open Source Philosophy
+
+DuinoEMBER is a freely available, AI-assisted experimental game engine created out of curiosity and a passion for embedded computing.
+
+Everyone is welcome to use, modify, distribute, improve and build upon this project, including for commercial purposes, under the MIT License.
+
+### Credits
+
+- **Rizzy** — Project conception, hardware integration, testing and development direction.
+- **ChatGPT** — AI-assisted programming, engine architecture, optimization and documentation.
+- **Google Gemini** — Additional technical analysis and optimization suggestions.
+
+This project is intended to encourage experimentation, learning and collaboration rather than restrict innovation.
+
+If you build something using DuinoEMBER, acknowledging the original project is appreciated.
+
+**Knowledge should be shared, not locked away.**
+
