@@ -1,0 +1,1685 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport"
+ content="width=device-width,initial-scale=1">
+<title>The Forbidden House interior expansion — P0.5.2 profiler</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#08090b;
+ color:#c7c4ba;font-family:Georgia,serif
+}
+#game{
+ position:relative;height:100dvh;
+ overflow:hidden;background:#000
+}
+canvas{
+ width:100%;height:100%;
+ object-fit:contain;
+ image-rendering:auto
+}
+#shade{
+ position:absolute;inset:0;
+ pointer-events:none;
+ background:radial-gradient(
+ ellipse,transparent 35%,#0009)
+}
+#menu{
+ position:absolute;left:7%;top:18%;
+ text-shadow:0 3px 15px #000
+}
+h1{
+ font-size:clamp(32px,6vw,90px);
+ font-weight:normal;letter-spacing:8px;
+ margin:0 0 25px
+}
+h1 small{
+ display:block;font-size:.35em;
+ letter-spacing:7px
+}
+button{
+ display:block;background:transparent;
+ color:#aaa;border:0;font:inherit;
+ font-size:20px;letter-spacing:4px;
+ padding:12px;cursor:pointer
+}
+button:hover,button.active{color:#fff}
+#connection{
+ position:absolute;right:20px;top:15px;
+ font:12px monospace
+}
+#connection button{
+ border:1px solid #555;
+ font-size:12px;letter-spacing:1px;
+ background:#111b
+}
+#hud{
+ position:absolute;inset:0;
+ pointer-events:none;display:none;
+ font:14px monospace
+}
+#floor{position:absolute;top:20px;left:20px}
+#keys{position:absolute;bottom:20px;left:20px}
+#stats{
+ position:absolute;bottom:20px;right:20px;
+ text-align:right;font-size:12px;color:#aaa
+}
+#message{
+ position:absolute;bottom:15%;width:100%;
+ text-align:center;font-size:16px
+}
+#cross{
+ position:absolute;left:50%;top:50%;
+ width:4px;height:4px;background:#ddd9;
+ border-radius:50%;
+ transform:translate(-50%,-50%)
+}
+#center{
+ position:absolute;inset:0;
+ background:#000;display:none;
+ align-items:center;justify-content:center;
+ flex-direction:column;text-align:center
+}
+#centerTitle{
+ font-size:clamp(30px,6vw,80px);
+ letter-spacing:10px
+}
+#centerSub{
+ color:#888;margin-top:20px;
+ letter-spacing:3px
+}
+#panel{
+ position:absolute;left:50%;top:50%;
+ transform:translate(-50%,-50%);
+ background:#101114ed;padding:30px;
+ min-width:300px;border:1px solid #444;
+ display:none
+}
+#panel label{display:block;margin:18px 0}
+#panel input{width:100%;accent-color:#944}
+#panel select{
+ background:#222;color:#ddd;padding:8px
+}
+#footer{
+ position:absolute;bottom:20px;left:7%;
+ color:#777;font:12px monospace;
+ letter-spacing:2px
+}
+#skip{
+ position:absolute;bottom:30px;right:30px;
+ display:none
+}
+</style>
+</head>
+
+<body>
+<div id="game">
+
+<canvas id="screen" width="320" height="180"></canvas>
+<div id="shade"></div>
+
+<div id="menu">
+ <h1><small>THE FORBIDDEN</small>HOUSE</h1>
+ <button id="start">START</button>
+ <button id="settings">SETTINGS</button>
+ <button id="credits">CREDITS</button>
+</div>
+
+<div id="connection">
+ <button id="connect">CONNECT ARDUINO</button>
+ <select id="baudChoice" aria-label="Serial baud rate"><option value="250000">250000 baud</option><option value="400000">400000 baud (experimental)</option><option value="500000">500000 baud (experimental)</option></select>
+ <div id="status">DISCONNECTED</div>
+</div>
+
+<div id="footer">
+ DUINOEMBER · V0.46 recovery A HOUSE WITH SECRETS
+</div>
+
+<div id="hud">
+ <div id="floor"></div>
+ <div id="keys"></div>
+ <div id="stats"></div>
+ <div id="message"></div>
+ <div id="cross"></div>
+</div>
+
+<div id="center">
+ <div id="centerTitle"></div>
+ <div id="centerSub"></div>
+ <button id="returnMenu">MAIN MENU</button>
+</div>
+
+<div id="panel"></div>
+<button id="skip">SKIP INTRO</button>
+
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+const canvas=$("screen");
+const ctx=canvas.getContext("2d",{alpha:false});
+
+const W=320,H=180;
+const HEADER=118, SHORT_HEADER=92;
+const MAX_PACKET=600;
+
+const MENU=0,INTRO=1,DAY=2,PLAY=3;
+const CAUGHT=4,WIN=5,LOSE=6;
+const SETTINGS=7,CREDITS=8;
+
+const latest=new Uint8Array(MAX_PACKET);
+const queue=new Uint8Array(65536);
+
+let queueLength=0;
+let latestLength=0;
+let geometryValid=false;
+
+const crcTable=new Uint16Array(256);
+
+for(let i=0;i<256;i++){
+ let c=i<<8;
+
+ for(let j=0;j<8;j++)
+  c=c&0x8000?
+   ((c<<1)^0x1021)&65535:
+   (c<<1)&65535;
+
+ crcTable[i]=c;
+}
+
+function crc16(a,start,end){
+ let c=65535;
+
+ for(let i=start;i<end;i++)
+  c=((c<<8)^
+   crcTable[((c>>8)^a[i])&255])&65535;
+
+ return c;
+}
+
+const u16=(a,p)=>a[p]|a[p+1]<<8;
+const i16=(a,p)=>u16(a,p)<<16>>16;
+
+const u32=(a,p)=>
+ (a[p]|a[p+1]<<8|
+ a[p+2]<<16|a[p+3]<<24)>>>0;
+
+let port=null,reader=null,writer=null;
+let connected=false,sending=false;
+let received=false,dirty=true;
+
+let state=MENU,previousState=-1;
+let pitch=0,mouse=0;
+
+let frames=0,fps=0;
+let crcErrors=0,missing=0,discarded=0;
+let lengthErrors=0,packedErrors=0,packedCRC=0,rawCRC=0,accepted=0,overflows=0;
+let autoBudget=true, budgetAt=0, budgetErrors=0, budgetReduced=0;
+let lastSequence=null;
+let lastSound=-1;
+let inputSequence=0;
+let cachedFrames=0;
+let peakRay=0;
+let maxFrameGap=0,lastArrival=0;
+let gapBins=new Uint32Array(6),gapSum=0,gapCount=0,readBatches=0,multiPacketBatches=0,maxBatchPackets=0,emptyReadBatches=0,serialReadBytes=0;
+
+let invertX=false,invertY=false;
+
+
+
+const pressed=new Set();
+const commands=[];
+
+const floors=[
+ "BASEMENT","GROUND FLOOR",
+ "FIRST FLOOR","ATTIC","TERRACE"
+];
+
+const messages=[
+ "",
+ "Key collected",
+ "This door is locked",
+ "Door operated",
+ "Gate requires key 1, fuse and crowbar",
+ "Went upstairs",
+ "Went downstairs",
+ "Left hiding place",
+ "Hiding — E to leave",
+ "She opened or broke a door",
+ "Found a hidden key. She may have heard you.",
+ "Walk upstairs",
+ "Walk downstairs",
+ "E — Search furniture",
+ "E — Hide",
+ "Hold your breath — follow the reaction prompt",
+ "STAIRS — Walk freely",
+ "Creak! Granny may have heard you",
+ "Distraction thrown",
+ "Flashlight battery empty",
+ "Fuse collected",
+ "Crowbar collected",
+ "E — Collect fuse",
+ "E — Collect crowbar",
+ "Rope collected", "Shovel collected", "Rope required to escape", "Find a shovel", "Digging — E to continue. Granny may hear you", "E — Collect rope", "E — Collect shovel", "E — Attach rope and escape", "E — Pick gate lock", "Turn the knob to find the lock position", "Correct position — press middle button", "Security sensor — hold hand 10–20 cm away"
+];
+
+function command(id,value=0){
+ if(connected)commands.push([id,value]);
+}
+
+// Audio is exclusively generated by the Arduino.
+function audioInit(){}
+function updateAmbience(){}
+function playSound(id){}
+
+async function connect(){
+ if(connected){
+  await disconnect();
+  return;
+ }
+
+ if(!navigator.serial){
+  $("status").textContent="USE CHROME OR EDGE";
+  return;
+ }
+
+ try{
+  audioInit();
+
+  port=await navigator.serial.requestPort();
+
+  await port.open({
+   baudRate:Number($("baudChoice").value),
+   bufferSize:65536
+  });
+
+  reader=port.readable.getReader();
+  writer=port.writable.getWriter();
+
+  $("status").textContent="INITIALIZING";
+
+  await new Promise(r=>setTimeout(r,2200));
+
+  queueLength=0;
+  geometryValid=false;
+  lastSequence=null;
+  lastSound=-1;
+  inputSequence=0;
+
+  crcErrors=0;
+  lengthErrors=packedErrors=packedCRC=rawCRC=accepted=overflows=0;
+  budgetAt=performance.now();budgetErrors=budgetReduced=0;
+  totalWire=totalRaw=wireSize=rawSize=0; recoveryAt=-1000;
+  missing=0;
+  discarded=0;
+  cachedFrames=0;
+  peakRay=0;
+  maxFrameGap=0;
+  lastArrival=0;
+  gapBins.fill(0);gapSum=gapCount=readBatches=multiPacketBatches=maxBatchPackets=emptyReadBatches=serialReadBytes=0;
+  frames=0;
+
+  connected=true;
+  received=false;
+
+  $("connect").textContent="DISCONNECT";
+  $("status").textContent="CONNECTED";
+
+  readLoop();
+
+ }catch(e){
+  $("status").textContent=e.message;
+ }
+}
+
+async function disconnect(){
+ profileStop();
+ connected=false;
+ received=false;
+
+ pressed.clear();
+ commands.length=0;
+
+ try{if(reader)await reader.cancel()}catch(e){}
+ try{if(reader)reader.releaseLock()}catch(e){}
+ try{if(writer)writer.releaseLock()}catch(e){}
+ try{if(port)await port.close()}catch(e){}
+
+ reader=null;
+ writer=null;
+ port=null;
+
+ state=MENU;
+ updateAmbience();
+ previousState=-1;
+ dirty=true;
+
+ $("connect").textContent="CONNECT ARDUINO";
+ $("status").textContent="DISCONNECTED";
+
+ updateUI();
+}
+
+async function readLoop(){
+ try{
+  while(connected){
+   const {value,done}=await reader.read();
+
+   if(done)break;
+
+   if(value && value.length){serialReadBytes+=value.length;const before=accepted;parse(value);const n=accepted-before;readBatches++;if(n>1)multiPacketBatches++;maxBatchPackets=Math.max(maxBatchPackets,n);}else{emptyReadBatches++;}
+  }
+ }catch(e){
+  $("status").textContent="SERIAL ERROR";
+ }finally{
+ }
+}
+
+let recoveryAt=-1000;
+let wireSize=0, rawSize=0, totalWire=0,totalRaw=0;
+function bitCount8(v){v-=((v>>1)&85);v=(v&51)+((v>>2)&51);return (v+(v>>4))&15;}
+function packedValid(start,length){
+ const n=queue[start+94], end=start+length-14;
+ if(n>48||end<start+HEADER)return false;
+ let saved=0;
+ for(let i=0;i<6;i++){saved+=3*bitCount8(queue[end+i])+2*bitCount8(queue[end+6+i]);}
+ return saved>12&&length===HEADER+384+n*2+14-saved;
+}
+function acceptFrame(start,length){
+ accepted++;
+ const shortFrame=!!(queue[start+13]&16);
+ const packed=!!(queue[start+13]&32);
+ wireSize=length;rawSize=shortFrame?HEADER+2:packed?HEADER+384+queue[start+94]*2+2:length;
+ totalWire+=wireSize;totalRaw+=rawSize;
+ const seq=u16(queue,start+5);
+ if(lastSequence!==null&&((seq-lastSequence)&65535)!==1)geometryValid=false;
+ if(shortFrame){
+  if(!geometryValid && performance.now()-recoveryAt>250){recoveryAt=performance.now();command(15);}
+  if(latest[7]!==queue[start+7]||latest[44]!==queue[start+40])geometryValid=false;
+  latest.set(queue.subarray(start,start+24));
+  latest.fill(0,24,28);
+  latest.set(queue.subarray(start+24,start+SHORT_HEADER),28);
+ }else{
+  if(packed){
+   latest.set(queue.subarray(start,start+HEADER));
+   const end=start+length-14;let r=start+HEADER,w=HEADER;
+   for(let i=0;i<48;i++){
+    const m=1<<(i%8),t=queue[end+(i>>3)]&m,s=queue[end+6+(i>>3)]&m;
+    for(let j=0;j<8;j++)latest[w++]=((t&&(j===2||j===3||j===7))||(s&&(j===4||j===5)))?0:queue[r++];
+   }
+   latest.set(queue.subarray(r,end),w);
+   latestLength=rawSize;
+  }else{latest.set(queue.subarray(start,start+length));latestLength=length;}
+  geometryValid=true;
+ }
+ received=true;
+ dirty=true;
+ frames++;
+
+
+ if(lastSequence!==null){
+  const gap=(seq-lastSequence-1)&65535;
+
+  if(gap<32768)missing+=gap;
+ }
+
+ lastSequence=seq;
+
+ const now=performance.now();
+
+ if(lastArrival){
+  const gap=now-lastArrival;
+  maxFrameGap=Math.max(maxFrameGap,gap);
+  gapSum+=gap;gapCount++;
+  gapBins[gap<20?0:gap<40?1:gap<60?2:gap<80?3:gap<120?4:5]++;
+ }
+
+ lastArrival=now;
+ profileFrame(now,shortFrame);
+
+ if(latest[13]&8)cachedFrames++;
+
+ peakRay=Math.max(peakRay,u32(latest,24));
+
+ if(state!==latest[7]){
+  state=latest[7];
+  updateUI();
+ }
+
+ updateAmbience();
+ if(lastSound!==latest[16]){
+  if(lastSound!==-1)playSound(latest[15]);
+  lastSound=latest[16];
+ }
+}
+
+function parse(bytes){
+ if(queueLength+bytes.length>queue.length){
+  overflows++;
+  discarded+=queueLength;
+  queueLength=0;
+  geometryValid=false;
+ }
+
+ if(bytes.length>queue.length){discarded+=bytes.length;geometryValid=false;return;}
+
+ queue.set(bytes,queueLength);
+ queueLength+=bytes.length;
+
+ let cursor=0;
+
+ while(cursor+5<=queueLength){
+  if(queue[cursor]!==0xFE||
+     queue[cursor+1]!==0x48||
+     queue[cursor+2]!==49){
+
+   cursor++;
+   discarded++;
+   continue;
+  }
+
+  const length=u16(queue,cursor+3);
+
+  if(length<SHORT_HEADER+2||length>MAX_PACKET){
+   lengthErrors++;geometryValid=false;
+   cursor++;
+   discarded++;
+   continue;
+  }
+
+  if(cursor+length>queueLength)break;
+  const shortFrame=!!(queue[cursor+13]&16);
+  const mode=queue[cursor+44];
+  const rays=queue[cursor+19];
+  const packed=!!(queue[cursor+13]&32);
+  const validLength=rays===48&&(packed?(!shortFrame&&mode===0&&length>=HEADER+14&&length<HEADER+384+2+queue[cursor+94]*2):shortFrame?length===SHORT_HEADER+2:
+   (mode===1?length>=HEADER+2:mode===0&&queue[cursor+94]<=48&&length===HEADER+rays*8+2+queue[cursor+94]*2));
+  if(!validLength){lengthErrors++;geometryValid=false;cursor++;discarded++;continue;}
+
+
+  const crcOK=crc16(queue,cursor+2,cursor+length-2)===u16(queue,cursor+length-2);
+  const layoutOK=crcOK&&(!packed||packedValid(cursor,length));
+  if(layoutOK){
+
+   acceptFrame(cursor,length);
+   cursor+=length;
+
+  }else{
+   if(!crcOK){crcErrors++;if(packed)packedCRC++;else rawCRC++;}else packedErrors++;
+   geometryValid=false;
+   discarded++;
+   cursor++;
+  }
+ }
+
+ if(!geometryValid && performance.now()-recoveryAt>250){recoveryAt=performance.now();command(15);}
+ if(cursor){
+  queue.copyWithin(0,cursor,queueLength);
+  queueLength-=cursor;
+ }
+}
+
+function inputMask(){
+ let m=0;
+
+ if(pressed.has("KeyW"))m|=1;
+ if(pressed.has("KeyS"))m|=2;
+ if(pressed.has("KeyA"))m|=4;
+ if(pressed.has("KeyD"))m|=8;
+
+ if(pressed.has("ShiftLeft")||
+    pressed.has("ShiftRight"))m|=16;
+
+ if(pressed.has("ControlLeft")||
+    pressed.has("KeyC"))m|=32;
+
+ return m;
+}
+
+let sentMask=0,sentMouse=0,writeCount=0,writeErrors=0,paintCount=0,paintErrors=0,paintMax=0;
+const inputPacket=new Uint8Array(10);
+
+async function sendInput(){
+ if(!connected||!writer||sending)return;
+
+ sending=true;
+
+ const dx=Math.max(-2000,
+  Math.min(2000,Math.round(mouse)));
+
+ mouse-=dx;
+
+ const cmd=commands.shift()||[0,0];
+
+ inputPacket[0]=0xA5;
+ inputPacket[1]=state===PLAY?inputMask():0;
+ inputPacket[2]=dx&255;
+ inputPacket[3]=(dx>>8)&255;
+ inputPacket[4]=Math.round(pitch)&255;
+ inputPacket[5]=cmd[0];
+ inputPacket[6]=cmd[1];
+ inputPacket[7]=inputSequence++&255;
+
+ const crc=crc16(inputPacket,0,8);
+
+ inputPacket[8]=crc&255;
+ inputPacket[9]=crc>>8;
+
+ try{
+  await writer.write(inputPacket);
+  sentMask=inputPacket[1];sentMouse=dx;writeCount++;
+ }catch(e){
+  writeErrors++;$("status").textContent="WRITE ERROR";
+ }finally{
+  sending=false;
+ }
+}
+
+setInterval(sendInput,20);
+
+// EXTERIOR PRESENTATION
+//
+// No house or tree coordinates are defined here.
+// All polygons arrive already projected.
+
+const palette=[
+ "#080c12",
+ "#202923",
+ "#49463c",
+ "#302d2a",
+ "#292d32",
+ "#45382a",
+ "#14201a",
+ "#1c2b22",
+ "#171719",
+ "#b28b48",
+ "#51463e",
+ "#77716a",
+ "#a99d91",
+ "#65492e"
+];
+
+const sky=ctx.createLinearGradient(0,0,0,H);
+
+sky.addColorStop(0,"#090f1d");
+sky.addColorStop(.65,"#303c46");
+sky.addColorStop(1,"#171d1e");
+
+function renderExterior(){
+ ctx.fillStyle=sky;
+ ctx.fillRect(0,0,W,H);
+
+ let p=HEADER;
+
+ const count=latest[45];
+
+ for(let i=0;i<count;i++){
+  if(p+2>latestLength-2)break;
+
+  const n=latest[p++];
+  const color=latest[p++];
+
+  if(n<3||n>4||
+     p+n*4>latestLength-2)break;
+
+  ctx.fillStyle=palette[color]||"#555";
+  ctx.beginPath();
+
+  for(let j=0;j<n;j++){
+   const x=i16(latest,p);
+   const y=i16(latest,p+2);
+
+   p+=4;
+
+   if(j===0)ctx.moveTo(x,y);
+   else ctx.lineTo(x,y);
+  }
+
+  ctx.closePath();
+  ctx.fill();
+ }
+
+ const elapsed=u32(latest,20);
+
+ if(state===INTRO&&elapsed>5900){
+  const alpha=Math.min(
+   1,(elapsed-5900)/1500);
+
+  ctx.fillStyle=`rgba(0,0,0,${alpha})`;
+  ctx.fillRect(0,0,W,H);
+ }
+}
+
+// INTERIOR TEXTURES
+
+const textures=[], mipmaps=[];
+
+function pack(r,g,b){
+ return (255<<24)|
+  (Math.max(0,Math.min(255,b))<<16)|
+  (Math.max(0,Math.min(255,g))<<8)|
+  Math.max(0,Math.min(255,r));
+}
+
+function prepareTextures(){
+while(textures.length<8) prepareTexture();
+}
+const TEX=128, MASK=TEX-1;
+function grain(x,y,seed){let n=Math.imul(x+seed*137,374761393)+Math.imul(y+seed*31,668265263);n=Math.imul(n^(n>>>13),1274126177);return ((n^(n>>>16))>>>0)/4294967295;}
+function noise(x,y,scale,seed){const q=x/scale,w=y/scale,a=Math.floor(q),b=Math.floor(w),f=q-a,g=w-b,u=f*f*(3-2*f),v=g*g*(3-2*g),m=TEX/scale;const h=(i,j)=>grain((i+m)%m,(j+m)%m,seed);return (h(a,b)*(1-u)+h(a+1,b)*u)*(1-v)+(h(a,b+1)*(1-u)+h(a+1,b+1)*u)*v;}
+function prepareTexture(){
+ if(textures.length>=8)return;
+ const m=textures.length,t=new Uint32Array(TEX*TEX);
+ for(let y=0;y<TEX;y++)for(let x=0;x<TEX;x++){
+  const coarse=noise(x,y,32,m), fine=noise(x,y,8,m+8), grit=grain(x,y,m+16), n=(coarse-.5)*30+(fine-.5)*17+(grit-.5)*12;
+  let r=100,g=94,b=83, k=1;
+  if(m===1){r=99;g=101;b=96;k=1-(coarse>.72?.18:0);}
+  if(m===2){const yy=y%32,xx=(x+((y>>5)&1)*32)%64;const mortar=yy<3||xx<3;r=mortar?63:133;g=mortar?59:77;b=mortar?53:57;k=mortar?.85:Math.min(1, .68+Math.min(yy-3,xx-3,31-yy,63-xx)*.12);}
+  if(m===3){r=95;g=101;b=82;if(x%64<3)k=.52;}
+  if(m===4||m===5||m===6){r=m===6?80:119;g=m===6?57:85;b=m===6?39:54;const seam=x%(m===4?32:64);k=seam<2|| (m!==4&&y%64<2)?.48: .87+.13*Math.sin(x*1.4+coarse*9+fine*2);if(m===5&&y%64>29&&y%64<34&&x%64>23&&x%64<41){r=154;g=126;b=80;k=1;}}
+  if(m===7){r=47;g=50;b=51;if(x%32<5||y%64<4){r=124;g=126;b=122;}k=.8+fine*.2;}
+  if(m===0||m===1||m===3){const crack=Math.abs(Math.sin(x*.07+y*.045+coarse*2.8));if(crack<.035&&fine>.48)k*=.62;}
+  t[y*TEX+x]=pack((r+n)*k,(g+n)*k,(b+n)*k);
+ }
+ textures.push(t);
+ const levels=[t];let size=TEX;
+ while(size>1){const n=size>>1,prev=levels[levels.length-1],out=new Uint32Array(n*n);
+ for(let y=0;y<n;y++)for(let x=0;x<n;x++){const i=y*2*size+x*2, a=prev[i],b=prev[i+1],c=prev[i+size],d=prev[i+size+1];out[y*n+x]=pack(((a&255)+(b&255)+(c&255)+(d&255))/4,(((a>>>8)&255)+((b>>>8)&255)+((c>>>8)&255)+((d>>>8)&255))/4,(((a>>>16)&255)+((b>>>16)&255)+((c>>>16)&255)+((d>>>16)&255))/4);}
+ levels.push(out);size=n;} mipmaps.push(levels);
+}
+function texel(m,u,v,l=0){l=Math.max(0,Math.min(7,l|0));const n=TEX>>l;return mipmaps[m][l][(Math.floor(v*n)&(n-1))*n+(Math.floor(u*n)&(n-1))];}
+
+const image=ctx.createImageData(W,H);
+const pixels=new Uint32Array(image.data.buffer);
+const solidPlane=new Uint8Array(W*H);
+const planeDepth=new Float32Array(H);
+
+const flashlightMap=new Float32Array(W*H);
+let lightPrepared=false, lightRows=0;
+function prepareLight(){
+ while(!lightPrepared) prepareLightRows(16);
+}
+function prepareLightRows(count){
+const end=Math.min(H,lightRows+count);
+for(let y=lightRows;y<end;y++){
+ for(let x=0;x<W;x++){
+  const dx=(x-W/2)/(W*.38);
+  const dy=(y-H/2)/(H*.45);
+
+  flashlightMap[y*W+x]=
+   Math.exp(-(dx*dx+dy*dy)*2);
+ }
+}
+lightRows=end; lightPrepared=lightRows===H;
+}
+function shade(color,light){
+ const r=Math.min(255,(color&255)*light);
+ const g=Math.min(255,((color>>8)&255)*light);
+ const b=Math.min(255,((color>>16)&255)*light);
+
+ return (255<<24)|(b<<16)|(g<<8)|r;
+}
+
+// Presentation-only copy of the Arduino's static floor layout.
+const portalMaps=[["111111111111", "100501060001", "100001006601", "100507000001", "100001000061", "110111110111", "100000000001", "105005000001", "100510050061", "100010000001", "100000000001", "111111111111"], ["222222222222", "200602000002", "200002056602", "200507000002", "200002000062", "220222220222", "200000000002", "205000500002", "200502050062", "200007000002", "200002000002", "222222222222"], ["333333333333", "300603060003", "300003000053", "300507005503", "300503000003", "330333330333", "300000000003", "305060000053", "300003060003", "300007000003", "306003000003", "333333333733", "250000000002", "200000000602", "200050000002", "222222222822"], ["444444444444", "400500000004", "400000066004", "400540040004", "400000000054", "440444440444", "400000000004", "406004005004", "400507050604", "400004000004", "400000000064", "444444444444"], ["666666666666", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "600000000006", "666666666666"]];
+const portalDoors=[[0,5,3],[1,5,3],[1,5,9],[2,5,3],[2,5,9],[3,5,8],[2,9,11]];
+let portalCache=null;
+function preparePortalMap(){
+ portalCache=portalMaps.map(rows=>Uint8Array.from(rows.join(""),Number));
+}
+function portalTile(f,x,y){
+ if(x<0||y<0||x>=12||y>=portalMaps[f].length)return 1;
+ const m=portalCache?portalCache[f][y*12+x]:+portalMaps[f][y][x];
+ if(m===8)return 7;
+ if(m!==7)return m;
+ const i=portalDoors.findIndex(d=>d[0]===f&&d[1]===x&&d[2]===y);
+ return i>=0&&(latest[80]&(1<<i))?0:4;
+}
+// Trace only the part of a viewing ray beyond an actual stairwell opening.
+function portalHit(f,cx,cy,rx,ry,eyeZ,slope,start,hint){
+ const end=((slope<0?f:f+1)-eyeZ)/slope;
+ let d=start+.001;
+ if(end<=d)return null;
+ let mx=Math.floor(cx+rx*d),my=Math.floor(cy+ry*d);
+ const sx=rx<0?-1:1,sy=ry<0?-1:1;
+ let tx=rx?((mx+(sx>0?1:0))-cx)/rx:Infinity;
+ let ty=ry?((my+(sy>0?1:0))-cy)/ry:Infinity;
+ const ix=rx?Math.abs(1/rx):Infinity,iy=ry?Math.abs(1/ry):Infinity;
+ let side=false;
+ for(let n=0;n<26&&d<end;n++){
+  const m=portalTile(f,mx,my),exit=Math.min(tx,ty,end);
+  if(m){
+   const z=eyeZ+slope*d,top=f+((m===5||m===6)?.45:1);
+   let hit=d;
+   if(z>top&&slope<0)hit=(top-eyeZ)/slope;
+   if(hit<=exit&&eyeZ+slope*hit<=top+.001&&eyeZ+slope*hit>=f-.001){
+    const u=Math.floor((side?cy+ry*hit:cx+rx*hit)*32)&31;
+    const v=Math.max(0,Math.min(31,Math.floor((top-eyeZ-slope*hit)*32)));
+    // Only use the Arduino texture coordinate when the PC confirms the wall and depth.
+    const useHint=hint&&m!==5&&m!==6&&hint.material===m&&hint.side===side&&Math.abs(hint.depth-hit)<.035&&Math.abs(hint.u-u)<=1;
+    return [hit,texel(m,(useHint?hint.u/32:(side?cy+ry*hit:cx+rx*hit)),(top-eyeZ-slope*hit))];
+   }
+  }
+  if(tx<ty){d=tx;tx+=ix;mx+=sx;side=true;}else{d=ty;ty+=iy;my+=sy;side=false;}
+ }
+ if(f===4&&slope>0)return null;
+ const wx=cx+rx*end,wy=cy+ry*end;
+ const seam=(Math.floor(wx*32)&31)<2||(Math.floor(wy*32)&31)<2;
+ return [end,slope<0?(seam?pack(28,21,16):pack(75,54,35)):(seam?pack(30,29,27):pack(64,62,58))];
+}
+
+const depthColumn=new Float32Array(H);
+const skyMoon=new Uint8Array(W),skyTree=new Float64Array(W);
+let skyLastDx=NaN,skyLastDy=NaN,skyLastHorizon=NaN;
+function renderWorld(){
+ prepareTextures(); prepareLight();
+ const rays=latest[19]||48;
+
+ const cx=i16(latest,28)/512;
+ const cy=i16(latest,30)/512;
+
+ const dx=i16(latest,32)/4096;
+ const dy=i16(latest,34)/4096;
+
+ const horizon=(latest[90]&1)?latest[91]:H/2-pitch*2;
+ const stair=latest[56]-1;
+ const active=stair>=0;
+ const flights=[];
+ for(const [id,p] of [[latest[70]-1,58],[latest[71]-1,72]]){
+  if(id<0)continue;
+  const ax=i16(latest,p)/512,ay=i16(latest,p+2)/512;
+  flights.push({id,ax,ay,alongX:(i16(latest,p+4)/512-ax)/3,alongY:(i16(latest,p+6)/512-ay)/3});
+ }
+ const eyeZ=active?stair+u16(latest,66)/1536+.5:latest[8]+.5;
+ const floorZ=latest[8], zShift=eyeZ-floorZ-.5;
+
+
+
+ const brightness=((latest[90]&2)?latest[92]:latest[18])/100;
+ const lightOn=!!(latest[13]&1);
+ const ambient=(latest[90]&8)?latest[93]/100:.18;
+
+ if(dx!==skyLastDx||dy!==skyLastDy||horizon!==skyLastHorizon){
+ skyLastDx=dx;skyLastDy=dy;skyLastHorizon=horizon;
+ const skyHeading=Math.atan2(dy,dx);
+ for(let x=0;x<W;x++){
+  const az=skyHeading+(x/W-.5)*1.57;
+  skyMoon[x]=Math.abs(Math.atan2(Math.sin(az-1),Math.cos(az-1)))<.075;
+  skyTree[x]=horizon*(.76+.12*Math.sin(az*19)+.05*Math.sin(az*43));
+ }
+ }
+ const skyPixel=(x,y)=>skyMoon[x]&&Math.abs(y-horizon*.38)<H*.055?pack(205,211,192):y>skyTree[x]?pack(8,17,19):pack(12,20,38);
+ // Arduino roof flags describe the static roof footprint, not player location.
+ const roofFlags=latest[90];
+ for(let y=0;y<H;y++){
+  const floor=y>horizon;
+
+  const planeHeight=floor?eyeZ-floorZ:floorZ+1-eyeZ;
+  const distance=H*Math.max(.02,planeHeight)/Math.max(.5,Math.abs(y+.5-horizon));
+
+  planeDepth[y]=distance;
+  let wx=cx+distance*(dx+dy);
+  let wy=cy+distance*(dy-dx);
+
+  const sx=-2*dy*distance/W;
+  const sy=2*dx*distance/W;
+
+  const fog=1/(1+distance*.09);
+  const base=y*W;
+
+  for(let x=0;x<W;x++){
+   const fx=Math.floor(wx);
+   const fy=Math.floor(wy);
+
+   const tx=(wx-fx)*32|0;
+   const ty=(wy-fy)*32|0;
+
+   let r,g,b;
+
+   if(floor){
+    const plank=fy&1;
+    const seam=ty<2||tx<1;
+    const n=(tx*7+ty*13)%9;
+
+    r=seam?28:75+plank*9+n;
+    g=seam?21:54+plank*7+n;
+    b=seam?16:35+plank*5+n;
+
+    if((roofFlags&64)&&fy>=12){
+     const n=(tx*13+ty*7)%17;
+     r=35+n;g=48+n;b=29+n;
+    }else if(roofFlags&128){r=65+(tx%7);g=63+(ty%7);b=59;}
+   }else{
+    const seam=tx<1||ty<1;
+
+    r=seam?30:64;
+    g=seam?29:62;
+    b=seam?27:58;
+   }
+
+   if(!floor||!(roofFlags&64&&fy>=12)){const c=texel(floor?((roofFlags&128)?1:4):0,wx,wy,Math.max(0,Math.floor(Math.log2(Math.max(1,Math.abs(sx)*TEX,Math.abs(sy)*TEX)))));r=(r+(c&255))*.5;g=(g+((c>>8)&255))*.5;b=(b+((c>>16)&255))*.5;}
+   let light=ambient;
+
+   if(lightOn)
+    light+=flashlightMap[base+x]*brightness;
+
+   light*=fog;
+
+   // The staircase opening is not a flat floor or ceiling.
+   let opening=false;
+   for(const {id,ax,ay,alongX,alongY} of flights){
+    if(floor ? id+1!==floorZ : id!==floorZ)continue;
+    const along=(wx-ax)*alongX+(wy-ay)*alongY;
+    const cross=-(wx-ax)*alongY+(wy-ay)*alongX;
+    if(along>=0&&along<=3&&Math.abs(cross)<.48){opening=true;break;}
+   }
+   const openRoof=(roofFlags&128)||((roofFlags&64)&&fy>=12);
+   if(openRoof&&!floor&&!opening){
+    pixels[base+x]=skyPixel(x,y);
+    solidPlane[base+x]=2;wx+=sx;wy+=sy;continue;
+   }
+   solidPlane[base+x]=opening?0:1;
+   pixels[base+x]=opening?pack(12,10,8):pack(r*light,g*light,b*light);
+
+   wx+=sx;
+   wy+=sy;
+  }
+ }
+
+ for(let x=0;x<W;x++){
+  const rayX=(x+.5)*rays/W-.5;
+  const column=Math.max(0,Math.min(rays-1,Math.round(rayX)));
+
+  const p=HEADER+column*8;
+
+  depthColumn.fill(Infinity);
+  const rt=(x+.5)/W*2-1, prx=dx-dy*rt, pry=dy+dx*rt;
+  let hint=null;
+  const n=latest[94];
+  if(active&&n&&geometryValid&&(latest[90]&16)){
+   const pos=Math.max(0,Math.min(n-1,(x+.5)*n/W-.5));
+   const base=HEADER+rays*8, q=Math.round(pos), p=base+q*2;
+   let height=latest[p], surface=latest[p+1], u=(surface&15)*2+1;
+   const lo=Math.floor(pos), hi=Math.ceil(pos), a=base+lo*2, b=base+hi*2;
+   const ha=latest[a], hb=latest[b], sa=latest[a+1], sb=latest[b+1];
+   if(ha>1&&ha<255&&hb>1&&hb<255&&(sa&240)===(sb&240)&&Math.abs((sa&15)-(sb&15))<=4){
+    const t=pos-lo; height=1/((1-t)/ha+t/hb); u=Math.round(((sa&15)*(1-t)+(sb&15)*t)*2+1);
+   }
+   if(height>1&&height<255)hint={depth:80/height,material:(surface>>4)&7,side:!!(surface&128),u};
+  }
+  for(let y=0;y<H;y++){
+   const index=y*W+x;
+   if(solidPlane[index]){depthColumn[y]=solidPlane[index]===2?Infinity:planeDepth[y];continue;}
+   const slope=(horizon-y-.5)/H, f=floorZ+(slope<0?-1:1);
+   if(f<0||f>4||Math.abs(slope)<1e-6)continue;
+   const hit=portalHit(f,cx,cy,prx,pry,eyeZ,slope,planeDepth[y],f===(floorZ===stair?stair+1:stair)?hint:null);
+   if(hit){depthColumn[y]=hit[0];pixels[index]=shade(hit[1],(ambient+(lightOn?flashlightMap[index]*brightness:0))/(1+hit[0]*.09));}
+   else if(f===4&&slope>0)pixels[index]=skyPixel(x,y);
+   // Adjacent-floor Granny billboard, clipped to the portal and its depth.
+   const ez=u16(latest,68)/512;
+   if(latest[81]===f){
+    const gx=i16(latest,82)/512-cx,gy=i16(latest,84)/512-cy;
+    const gd=gx*dx+gy*dy, lateral=-gx*dy+gy*dx;
+    const u=(rt*gd-lateral)/.45+.5,v=eyeZ+slope*gd-ez;
+    if(gd>planeDepth[y]&&gd<depthColumn[y]&&u>0&&u<1&&v>0&&v<.9){
+     const head=(u-.5)**2+((v-.75)*2)**2<.10;
+     if(head||(v<.63&&Math.abs(u-.5)<.35)){depthColumn[y]=gd;pixels[index]=shade(head?pack(155,145,132):pack(77,70,65),.25+(lightOn?flashlightMap[index]*brightness:0));}
+    }
+   }
+  }
+  let furnitureTop=Infinity,furnitureBottom=-Infinity;
+  function drawSurface(offset,low){
+  let h=latest[offset]*2.25;
+  const surface=latest[offset+1];
+  if(low&&(surface&112)===112){
+   // AVR supplies near/far ratio and independent nearest-leg depth.
+   const near=180/h,far=near*15/Math.max(1,surface&15),legH=latest[p+7]*2.25;
+   const eye=eyeZ-floorZ;
+   const paint=(y,d,c)=>{if(y<0||y>=H||d>depthColumn[y]+.015)return;depthColumn[y]=d;const i=y*W+x;pixels[i]=shade(c,(ambient+(lightOn?flashlightMap[i]*brightness:0))/(1+d*.09));};
+   const band=(a,b,d,c)=>{for(let y=Math.max(0,Math.floor(Math.min(a,b)));y<Math.min(H,Math.ceil(Math.max(a,b)));y++)paint(y,d,c);};
+   if(h>0){
+    if(legH)band(horizon+(eye-.34)*legH,horizon+eye*legH,180/legH,pack(90,55,30));
+    band(horizon+(eye-.44)*h,horizon+(eye-.34)*h,near,pack(120,76,40));
+    const k=180*(eye-.44),a=horizon+k/near,b=horizon+k/far;
+    if(k>0)for(let y=Math.max(0,Math.floor(Math.min(a,b)));y<Math.min(H,Math.ceil(Math.max(a,b)));y++){const d=k/(y+.5-horizon);if(d>=near&&d<=far)paint(y,d,pack(151,101,57));}
+   }
+   return;
+  }
+
+  const material=(surface>>4)&7;
+  let u=(surface&15)*2+1;
+  const neighbor=column+(rayX<column?-1:1);
+  if(neighbor>=0&&neighbor<rays){
+   const q=offset+(neighbor-column)*8;
+   const nh=latest[q]*2.25, ns=latest[q+1];
+   if(nh>0&&(ns&240)===(surface&240)&&Math.abs(nh-h)<Math.max(5,h*.22)){
+    let du=(ns&15)*2+1-u;
+    if(du>16)du-=32;if(du< -16)du+=32;
+    const t=Math.min(.5,Math.abs(rayX-column));
+    const ih=h*(1-t)+nh*t; u+=du*t*nh/ih;h=ih;
+   }
+  }
+  const uu=u*TEX/32;
+  const tx=Math.floor(uu)&MASK;
+  const tx2=(tx+1)&MASK, blend=uu-Math.floor(uu);
+  const side=!!(surface&128);
+
+  if(h>0){
+   const facade=!low&&floorZ===2&&material===1;
+   const top=(low?horizon+h*.05:horizon-h/2-(facade?2*h:0))+zShift*h;
+   const bottom=horizon+h/2+zShift*h;
+
+   const useFog=!!(latest[90]&4), useSide=useFog;
+   const packedFog=latest[p+6+(low?1:0)]/255;
+   const fog=useFog?(useSide&&side?packedFog/.75:packedFog):1/(1+180/h*.09);
+   const wallLight=useSide&&useFog?packedFog:fog*(side?.75:1);
+   const lod=Math.max(0,Math.min(7,Math.floor(Math.log2(TEX/Math.max(1,bottom-top))))); const size=TEX>>lod, texture=mipmaps[material][lod]; const mu=u*size/32, mx=Math.floor(mu)&(size-1), mx2=(mx+1)&(size-1), mb=mu-Math.floor(mu);
+   if(low){
+    // Reconstruct the furniture cell exit from the hit face and camera ray.
+    const t=(x+.5)/W*2-1;
+    const rx=dx-dy*t,ry=dy+dx*t;
+    const depth=180/h;
+    const hx=cx+rx*depth,hy=cy+ry*depth;
+    const fx=side?Math.round(hx):Math.floor(hx);
+    const fy=side?Math.floor(hy):Math.round(hy);
+    const cellX=side&&rx<0?fx-1:fx;
+    const cellY=!side&&ry<0?fy-1:fy;
+    const exitX=Math.abs(rx)<1e-6?Infinity:((rx>0?cellX+1:cellX)-cx)/rx;
+    const exitY=Math.abs(ry)<1e-6?Infinity:((ry>0?cellY+1:cellY)-cy)/ry;
+    const far=Math.max(depth,Math.min(exitX,exitY));
+    furnitureTop=horizon+(9+180*zShift)/far; furnitureBottom=bottom;
+    for(let y=Math.max(0,Math.floor(furnitureTop));y<Math.min(H,Math.ceil(top));y++){
+     const d=(9+180*zShift)/(y+.5-horizon);
+     if(d<=0)continue;
+     const wx=cx+rx*d,wy=cy+ry*d;
+     const ix=Math.floor(wx*32)&31,iy=Math.floor(wy*32)&31;
+     const index=y*W+x;
+     if(d>depthColumn[y]+.015)continue;
+     depthColumn[y]=d;
+     pixels[index]=shade(texel(material,wx,wy,Math.max(0,Math.floor(Math.log2(Math.max(1,d*1.5))))),(.24+(lightOn?flashlightMap[index]*brightness:0))*fog);
+    }
+   }
+
+   for(let y=Math.max(0,Math.floor(top));
+       y<Math.min(H,Math.ceil(bottom));y++){
+
+    const ty=Math.max(0,Math.min(MASK,
+     ((y-top)*TEX/(bottom-top))|0));
+
+    const index=y*W+x;
+
+    let light=ambient;
+
+    if(lightOn)
+     light+=flashlightMap[index]*brightness;
+
+    light*=wallLight;
+
+    const my=Math.min(size-1,ty>>lod); let c0=texture[my*size+mx],c1=texture[my*size+mx2]; const blend=facade?0:mb;
+    if(facade){
+     const v=(y-top)/h, row=Math.floor(v*TEX)&MASK;
+     const window=(v<2)&&(v%1>.23&&v%1<.73)&&tx>TEX/4&&tx<TEX*3/4;
+     c0=c1=window?pack(12,17,21):textures[2][row*TEX+tx];
+    }
+    const c=pack((c0&255)*(1-blend)+(c1&255)*blend,((c0>>8)&255)*(1-blend)+((c1>>8)&255)*blend,((c0>>16)&255)*(1-blend)+((c1>>16)&255)*blend);
+    if(180/h>depthColumn[y]+.015)continue;
+    depthColumn[y]=180/h;
+    pixels[index]=shade(c,light);
+   }
+  }
+
+  }
+  drawSurface(p,false);
+  const spriteDepth=latest[p+4];
+  const furnitureDepth=latest[p+2];
+  const furnitureInFront=furnitureDepth>=spriteDepth;
+  if(!furnitureInFront)drawSurface(p+2,true);
+  const sprite=latest[p+5];
+  const scale=[0,100,25,90,65,65,100,35,70,75,100,65,65,75][sprite>>4]||100;
+  const sh=spriteDepth*scale/100*2.25;
+  if(furnitureInFront)drawSurface(p+2,true);
+  for(const {id,ax,ay,alongX,alongY} of flights){
+   // Project the Arduino-defined flight as 12 solid treads and risers.
+   const t=(x+.5)/W*2-1, rx=dx-dy*t,ry=dy+dx*t;
+   const pa=(cx-ax)*alongX+(cy-ay)*alongY;
+   const pc=-(cx-ax)*alongY+(cy-ay)*alongX;
+   const ra=rx*alongX+ry*alongY,rc=-rx*alongY+ry*alongX;
+   const lightAt=(y,d)=> (.23+(lightOn?flashlightMap[y*W+x]*brightness:0))/(1+d*.09);
+   function span(y0,y1,d0,d1,color){
+    const lo=Math.max(0,Math.ceil(Math.min(y0,y1))),hi=Math.min(H-1,Math.floor(Math.max(y0,y1)));
+    for(let y=lo;y<=hi;y++){
+     const k=y1===y0?0:(y-y0)/(y1-y0);
+     const d=1/((1-k)/d0+k/d1);
+     if(d<depthColumn[y]&&(!solidPlane[y*W+x]||d<=planeDepth[y]+.015)){depthColumn[y]=d;pixels[y*W+x]=shade(color,lightAt(y,d));}
+    }
+   }
+   for(let n=0;n<12;n++){
+    const a=n*.25,b=a+.25,z=id+(n+.5)/12;
+    let near=.035,far=30;
+    if(Math.abs(ra)<1e-6){if(pa<a||pa>b)continue;}
+    else{const d0=(a-pa)/ra,d1=(b-pa)/ra;near=Math.max(near,Math.min(d0,d1));far=Math.min(far,Math.max(d0,d1));}
+    if(Math.abs(rc)<1e-6){if(Math.abs(pc)>.48)continue;}
+    else{const d0=(-.48-pc)/rc,d1=(.48-pc)/rc;near=Math.max(near,Math.min(d0,d1));far=Math.min(far,Math.max(d0,d1));}
+    if(far<near)continue;
+    span(horizon+H*(eyeZ-z)/near,horizon+H*(eyeZ-z)/far,near,far,pack(112,79,49));
+    if(Math.abs(ra)>1e-6){
+     const d=(a-pa)/ra;
+     if(d>.035&&Math.abs(pc+rc*d)<=.48){
+      span(horizon+H*(eyeZ-z)/d,horizon+H*(eyeZ-(z-1/12))/d,d,d,pack(76,48,29));
+     }
+    }
+   }
+  }
+  if(!sh)continue;
+
+  const type=sprite>>4;
+  const sx=(sprite&15)/15;
+
+  const spriteZ=type===1?u16(latest,68)/512:floorZ;
+  const bottom=horizon+(type===2?sh*2:sh*.5)+(eyeZ-spriteZ-.5)*spriteDepth*2.25;
+
+  const top=bottom-sh;
+
+  for(let y=Math.max(0,Math.floor(top));
+      y<Math.min(H,bottom);y++){
+
+   const sy=(y-top)/sh;
+
+   let color=0;
+
+   if(type===1){
+    const head=(sx-.5)**2+
+     ((sy-.15)*1.5)**2<.10;
+
+    const body=sy>.28&&
+     Math.abs(sx-.5)<.18+sy*.22;
+
+    if(head){
+     color=pack(155,145,132);
+
+     if(sy>.12&&sy<.19&&
+      (Math.abs(sx-.35)<.07||
+       Math.abs(sx-.65)<.07))
+      color=pack(12,10,10);
+
+    }else if(body){
+     color=pack(77,70,65);
+    }
+   }
+
+   if(type===2){
+    if((sy<.45&&Math.abs(sx-.5)<.3)||
+       (sy>=.4&&Math.abs(sx-.5)<.12))
+     color=pack(220,175,65);
+   }
+
+   if(type===3){
+    color=pack(75,49,30);
+
+    if(sx<.08||sx>.92||
+       Math.abs(sx-.5)<.04)
+     color=pack(30,21,15);
+   }
+
+   if((type===4||type===5)&&sy>.45){
+    color=Math.floor(sy*12)%2===0?
+     pack(50,47,39):pack(100,95,78);
+   }
+
+   if(type===6)
+    color=pack(50,78,47);
+   if(type===7 && ((sy>.65&&Math.abs(sx-.5)<.4)||(sy<=.65&&Math.abs(sx-.5)>.18&&Math.abs(sx-.5)<.34)))color=pack(125,125,120);
+
+   if(color){
+    if(furnitureInFront&&furnitureDepth&&y>=furnitureTop&&y<furnitureBottom)continue;
+    if(180/(spriteDepth*2.25)>depthColumn[y]+.02)continue;
+    const index=y*W+x;
+
+    let light=.3;
+
+    if(lightOn)
+     light+=flashlightMap[index]*brightness;
+
+    pixels[index]=shade(color,light);
+   }
+  }
+ }
+
+ ctx.putImageData(image,0,0);
+
+ if(latest[13]&2){
+  ctx.fillStyle="#120d09";
+
+  for(let y=0;y<H;y+=22)
+   ctx.fillRect(0,y,W,15);
+ }
+
+ if(latest[47]&128){
+  const phase=latest[46];
+  ctx.fillStyle="#111";ctx.fillRect(55,120,210,40);
+  ctx.fillStyle="#fff";ctx.font="10px monospace";
+  ctx.fillText(`${latest[47]&32?"IR SENSOR":"MIDDLE BUTTON"}  ${phase<4?phase:"GO!"}`,65,132);
+  ctx.fillText(`HITS ${latest[47]&7}/5  MISS ${(latest[47]>>3)&3}`,65,145);
+  if(phase>=4){ctx.fillStyle="#39854b";ctx.fillRect(65,150,190*(100-phase)/96,5);}
+
+ }
+ if((latest[47]&224)===96){
+  const phase=latest[47]&7;
+  ctx.save();ctx.fillStyle="#111820";ctx.fillRect(65,70,190,100);
+  ctx.strokeStyle="#65798a";ctx.strokeRect(65,70,190,100);
+  ctx.textAlign="center";ctx.font="11px monospace";ctx.fillStyle="#eee";
+  ctx.fillText("SECURITY SENSOR",160,87);
+  ctx.fillStyle=phase===5?"#ff5555":phase===4?"#65c9ff":"#eee";
+  ctx.fillText(phase<=3?`GET READY ${phase}`:phase===4?"HOLD STILL":phase===5?"ALARM - TOO CLOSE":"HAND 10-30 CM",160,111);
+  ctx.fillStyle="#333";ctx.fillRect(85,125,150,9);
+  ctx.fillStyle="#65c9ff";ctx.fillRect(85,125,150*latest[46]/100,9);
+  ctx.fillStyle="#ccc";ctx.fillText(`DIST ${latest[115]===255?"--":latest[115]+" CM"}  Q - CANCEL`,160,155);ctx.restore();
+ }
+ if((latest[47]&224)===64){
+  // Presentation only: position and alignment come from the Arduino.
+  const ready=latest[14]===34, cx=160,cy=113;
+  ctx.save();
+  ctx.fillStyle="rgba(12,13,15,.94)";ctx.fillRect(95,49,130,126);
+  ctx.strokeStyle="#777";ctx.strokeRect(95.5,49.5,129,125);
+  ctx.textAlign="center";ctx.font="9px monospace";ctx.fillStyle="#ddd";
+  ctx.fillText("GATE LOCK",cx,61);
+  for(let i=0;i<=12;i++){
+   const a=Math.PI*.75+i*Math.PI*1.5/12;
+   ctx.strokeStyle="#999";ctx.lineWidth=1;ctx.beginPath();
+   ctx.moveTo(cx+Math.cos(a)*34,cy+Math.sin(a)*34);
+   ctx.lineTo(cx+Math.cos(a)*39,cy+Math.sin(a)*39);ctx.stroke();
+  }
+  const metal=ctx.createLinearGradient(cx-29,cy-29,cx+29,cy+29);
+  metal.addColorStop(0,"#b5b8bb");metal.addColorStop(.48,"#45494d");metal.addColorStop(1,"#96999b");
+  ctx.beginPath();ctx.arc(cx,cy,29,0,Math.PI*2);ctx.fillStyle=metal;ctx.fill();
+  ctx.strokeStyle=ready?"#70cf85":"#a5a5a5";ctx.lineWidth=2;ctx.stroke();
+  ctx.beginPath();ctx.arc(cx,cy,22,0,Math.PI*2);ctx.strokeStyle="#303438";ctx.lineWidth=1;ctx.stroke();
+  const angle=Math.PI*.75+latest[46]/255*Math.PI*1.5;
+  ctx.beginPath();ctx.moveTo(cx+Math.cos(angle)*8,cy+Math.sin(angle)*8);
+  ctx.lineTo(cx+Math.cos(angle)*25,cy+Math.sin(angle)*25);
+  ctx.strokeStyle=ready?"#aaffb5":"#f1e7ce";ctx.lineWidth=4;ctx.stroke();
+  ctx.font="9px monospace";ctx.fillStyle=ready?"#aaffb5":"#eee";
+  ctx.fillText(ready?"PRESS MIDDLE":"TURN KNOB",cx,155);
+  ctx.fillStyle="#bbb";ctx.fillText("Q - CANCEL",cx,168);ctx.restore();
+ }
+ if(latest[12]===2){
+  ctx.fillStyle="rgba(100,0,0,.05)";
+  ctx.fillRect(0,0,W,H);
+ }
+}
+
+function showSettings(){
+ $("panel").innerHTML=`
+  <h2>SETTINGS</h2>
+
+  <label>Brightness
+   <input id="bright" type="range"
+    min="50" max="250"
+    value="${latest[18]||150}">
+  </label>
+
+  <label>Mouse sensitivity
+   <input id="sens" type="range"
+    min="20" max="200"
+    value="${latest[46]||100}">
+  </label>
+
+  <label>Audio: Arduino buzzer (physical volume control)</label>
+
+  <label>
+   <input id="invertY" type="checkbox"
+    style="width:auto"
+    ${invertY?"checked":""}>
+   Invert mouse Y
+  </label>
+
+  <label>
+   <input id="invertX" type="checkbox"
+    style="width:auto"
+    ${invertX?"checked":""}>
+   Invert mouse X
+  </label>
+
+  <label>Rendering resolution
+   <select id="quality">
+    <option value="48">Performance — 48</option>
+
+   </select>
+  </label>
+
+  <label><input type="checkbox" id="unoPitch" ${latest[90]&1?"checked":""}> Arduino camera pitch</label>
+  <label><input type="checkbox" id="unoLight" ${latest[90]&2?"checked":""}> Arduino flashlight intensity</label>
+  <label><input type="checkbox" id="unoFog" ${latest[90]&4?"checked":""}> Arduino wall fog and side shading</label>
+  <label>Engine preset <select id="enginePreset"><option value="0">Performance</option><option value="7">Balanced</option><option value="31">Maximum Arduino (experimental)</option><option value="custom">Custom</option></select></label>
+  <label><input type="checkbox" id="unoAmbient" ${latest[90]&8?"checked":""}> Arduino battery-dependent ambient light</label>
+  <label><input type="checkbox" id="unoPortal" ${latest[90]&16?"checked":""}> Arduino adjacent-floor geometry (experimental)</label>
+  <label><input type="checkbox" id="autoBudget" ${autoBudget?"checked":""}> Reduce rays on communication errors</label><label>Adjacent ray budget <select id="portalBudget">${[0,3,6,12,24,48].map(n=>`<option value="${n}">${n}</option>`).join("")}</select></label>
+  <p>Primary sprites and furniture depth: Arduino (always). Stairwell geometry: Arduino-assisted with PC visibility validation. Pixel lighting: PC.</p>
+  <button id="full">FULLSCREEN</button>
+  <button id="back">BACK</button>
+ `;
+
+ $("portalBudget").value=String(latest[95]);
+ $("autoBudget").onchange=e=>{autoBudget=e.target.checked;};
+ $("portalBudget").onchange=e=>{budgetAt=performance.now();command(14,+e.target.value);};
+ const engineIds=["unoPitch","unoLight","unoFog","unoAmbient","unoPortal"];
+ const preset=$("enginePreset");
+ const mask=()=>engineIds.reduce((m,id,i)=>m|($(id).checked?1<<i:0),0);
+ const syncPreset=()=>{const m=mask();preset.value=[0,7,31].includes(m)?String(m):"custom";};
+ syncPreset();
+ for(const id of engineIds) $(id).onchange=()=>{syncPreset();command(13,mask());};
+ preset.onchange=()=>{if(preset.value==="custom")return;const m=+preset.value;engineIds.forEach((id,i)=>$(id).checked=!!(m&(1<<i)));command(13,m);};
+ $("quality").value=latest[19]||48;
+
+ $("bright").onchange=e=>
+  command(9,+e.target.value);
+
+ $("sens").onchange=e=>
+  command(10,+e.target.value);
+
+ $("quality").onchange=e=>
+  command(11,+e.target.value);
+
+
+
+ $("invertY").onchange=e=>
+  invertY=e.target.checked;
+
+ $("invertX").onchange=e=>
+  invertX=e.target.checked;
+
+ $("full").onclick=()=>{
+  if(document.fullscreenElement)
+   document.exitFullscreen();
+  else $("game").requestFullscreen();
+ };
+
+ $("back").onclick=()=>command(5);
+}
+
+function showCredits(){
+ $("panel").innerHTML=`
+  <div style="text-align:center">
+   <h2>THE FORBIDDEN HOUSE</h2>
+   <p>Powered by DuinoEMBER</p>
+   <hr>
+   <p>Programming Assistance</p>
+   <h3>ChatGPT</h3>
+   <p>Tester</p>
+   <h3>A Guy</h3>
+   <hr>
+   <p>Small hardware. Big worlds.</p>
+   <button id="back">BACK</button>
+  </div>
+ `;
+
+ $("back").onclick=()=>command(5);
+}
+
+function updateUI(){
+ const menu=state===MENU;
+ const play=state===PLAY;
+
+ $("menu").style.display=menu?"block":"none";
+ $("footer").style.display=menu?"block":"none";
+ $("hud").style.display=play?"block":"none";
+
+ $("skip").style.display=
+  state===INTRO?"block":"none";
+
+ $("panel").style.display=
+  state===SETTINGS||state===CREDITS||(menu&&choosingMode)?
+   "block":"none";
+
+ $("center").style.display=
+  [DAY,CAUGHT,WIN,LOSE].includes(state)?
+   "flex":"none";
+
+ $("connection").style.display=
+  menu||!connected?"block":"none";
+
+ if(menu){
+  ["start","settings","credits"].forEach(
+   (id,i)=>$(id).classList.toggle(
+    "active",latest[11]===i));
+ }
+
+ if(state===DAY){
+  $("centerTitle").textContent=
+   "DAY "+latest[9];
+
+  $("centerSub").textContent=
+   "Find a way out.";
+ }
+
+ if(state===CAUGHT){
+  $("centerTitle").textContent="";
+  $("centerSub").textContent="She found you.";
+ }
+
+ if(state===WIN){
+  $("centerTitle").textContent="ESCAPED";
+  $("centerSub").textContent=
+   latest[8]===4?"You escaped down the rope.":latest[8]===0?"You dug your way to freedom.":"You escaped through the courtyard gate.";
+ }
+
+ if(state===LOSE){
+  $("centerTitle").textContent="GAME OVER";
+  $("centerSub").textContent=
+   "You never made it out.";
+ }
+
+ $("returnMenu").style.display=
+  state===WIN||state===LOSE?"block":"none";
+
+ if(state!==previousState){
+  if(state===SETTINGS)showSettings();
+  if(state===CREDITS)showCredits();
+
+  if(state!==PLAY&&document.pointerLockElement)
+   document.exitPointerLock();
+
+  if(state===PLAY){
+   pitch=0;
+   mouse=0;
+  }
+
+  previousState=state;
+ }
+
+ if(play){
+  $("floor").textContent=
+   "DAY "+latest[9]+" · "+(latest[56]?"STAIRWELL":((latest[8]===2&&(latest[13]&64))?"COURTYARD":floors[latest[8]]));
+
+  const keys=(latest[10]&1?1:0)+
+   (latest[10]&2?1:0)+
+   (latest[10]&4?1:0);
+
+  $("keys").textContent=
+   `ROPE ${latest[10]&32?"✓":"—"} · SHOVEL ${latest[10]&64?"✓":"—"} · KEYS ${keys}/3 · FUSE ${latest[10]&8?"✓":"—"} · CROWBAR ${latest[10]&16?"✓":"—"} · STAMINA ${latest[86]}% · LIGHT ${latest[87]}% · STONES ${latest[88]} · NOISE ${latest[89]}/3 · E INTERACT · F LIGHT · G THROW`;
+
+  $("message").textContent=
+   messages[latest[14]]||"";
+ }
+}
+
+document.addEventListener("pointerdown",()=>audioInit(),{once:true});
+$("connect").onclick=connect;
+
+let loadingMode="Real-time", preloadBusy=false, preloadMs=0, preloadBuilt=0, preloadReused=0;
+const paintYield=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+function chooseStart(){
+ audioInit();updateAmbience();
+ if(!connected||preloadBusy)return;
+ const panel=$("panel");
+ panel.innerHTML='<h2>SELECT ENGINE MODE</h2><button id="rtMode">REAL-TIME</button><button id="preMode">PRELOADED</button><button id="cancelMode">BACK</button>';
+ panel.style.display="block";
+ choosingMode=true;
+ $("cancelMode").onclick=()=>{choosingMode=false;panel.style.display="none";};
+ $("rtMode").onclick=()=>beginMode(false);
+ $("preMode").onclick=()=>beginMode(true);
+}
+let choosingMode=false;
+async function beginMode(preload){
+ if(preloadBusy)return;
+ loadingMode=preload?"Preloaded":"Real-time";
+ preloadMs=0; preloadBuilt=0; preloadReused=0;
+ if(preload){
+  preloadBusy=true;
+  const panel=$("panel"), started=performance.now();
+  const total=8+Math.ceil(H/16)+2;
+  let done=0;
+  panel.innerHTML='<h2 style="color:#a44">THE FORBIDDEN HOUSE</h2><p id="loadStage">Preparing resources...</p><progress id="loadProgress" max="'+total+'" value="0" style="width:100%;accent-color:#944"></progress><p id="loadCount"></p>';
+  const step=async(label,reused,work)=>{
+   if(!connected||state!==MENU)throw Error("Loading cancelled");
+   $("loadStage").textContent=label;
+   if(reused)preloadReused++;else{work();preloadBuilt++;}
+   $("loadProgress").value=++done;
+   $("loadCount").textContent=done+" / "+total+" resource batches";
+   await paintYield();
+  };
+  try{
+   await paintYield();
+   for(let i=0;i<8;i++)await step("Preparing texture "+(i+1),textures.length>i,prepareTexture);
+   for(let i=0;i<Math.ceil(H/16);i++)await step("Preparing flashlight lookup",lightRows>=Math.min(H,(i+1)*16),()=>prepareLightRows(16));
+   await step("Preparing static house geometry",!!portalCache,preparePortalMap);
+   preloadMs=performance.now()-started;
+   if(!connected||state!==MENU)throw Error("Loading cancelled");
+  }catch(e){
+   preloadBusy=false;choosingMode=false;panel.style.display="none";return;
+  }
+  preloadBusy=false;
+ }
+ choosingMode=false;
+ $("panel").style.display="none";
+ command(6);
+}
+$("start").onclick=chooseStart;
+
+$("settings").onclick=()=>{if(!preloadBusy)command(7);};
+$("credits").onclick=()=>{if(!preloadBusy)command(8);};
+$("returnMenu").onclick=()=>command(5);
+$("skip").onclick=()=>command(1);
+
+canvas.onclick=()=>{
+ audioInit();
+ updateAmbience();
+
+ if(state===PLAY)
+  canvas.requestPointerLock();
+};
+
+document.addEventListener("mousemove",e=>{
+ if(document.pointerLockElement!==canvas||
+    state!==PLAY)return;
+
+ mouse+=e.movementX*(invertX?-1:1);
+
+ pitch=Math.max(-40,Math.min(40,
+  pitch+e.movementY*.12*(invertY?-1:1)));
+
+ dirty=true;
+});
+
+document.addEventListener("keydown",e=>{
+ pressed.add(e.code);
+
+ if(e.repeat)return;
+
+ if(state===PLAY){
+  if(e.code==="KeyE")command(1);
+  if(e.code==="KeyF")command(4);
+  if(e.code==="KeyG")command(12);
+  if(e.code==="KeyQ")command(2);
+  if(e.code==="KeyR")command(3);
+
+  if(e.code==="KeyP")
+   navigator.clipboard.writeText(
+    diagnosticReport());
+ }
+
+ if(state===MENU){
+  if(e.code==="ArrowUp")command(2);
+  if(e.code==="ArrowDown")command(3);
+  if(e.code==="Enter"){if(latest[11]===0)chooseStart();else command(1);}
+ }
+
+ if(e.code==="Escape"&&
+    state!==PLAY&&state!==MENU)
+  command(5);
+});
+
+document.addEventListener("keyup",e=>{
+ pressed.delete(e.code);
+});
+
+window.addEventListener("blur",()=>{
+ pressed.clear();
+ mouse=0;
+});
+
+document.addEventListener(
+ "pointerlockchange",()=>{
+  if(document.pointerLockElement!==canvas)
+   pressed.clear();
+ });
+
+let simHz=0, priorSim=null, priorSimTime=0;
+function diagnosticReport(){
+ return [
+  "THE FORBIDDEN HOUSE V0.46 recovery",
+  `Loading mode: ${loadingMode}`,
+  `Preload duration: ${preloadMs.toFixed(1)} ms`,
+  `Preload batches built / reused: ${preloadBuilt} / ${preloadReused}`,
+  `Arduino render flags: ${latest[90]&31}`,
+  `Adjacent-floor rays: ${latest[94]} / ${latest[95]} requested`,
+  `FPS: ${fps}`,
+  `Rays: ${latest[19]}`,
+  `Render: ${u32(latest,24)/1000} ms`,
+  `Peak render: ${peakRay/1000} ms`,
+  `Primary rays + shading (last recast): ${u16(latest,96)/1000} ms`,
+  `Portal rays (last recast): ${u16(latest,98)/1000} ms`,
+  `Previous UART enqueue span: ${u16(latest,100)/1000} ms`,
+  `Peak primary / portal / UART: ${u16(latest,104)/1000} / ${u16(latest,106)/1000} / ${u16(latest,108)/1000} ms`,
+  `Minimum sampled frame SRAM: ${u16(latest,102)} B`,
+  `Free SRAM: ${u16(latest,36)} B`,
+  `Compression time (last full geometry): ${u16(latest,110)/1000} ms`,
+  `Compression bytes saved (last full geometry): ${u16(latest,112)}`,
+  `Selected baud: ${$("baudChoice").value}`,
+  `Packet bytes (wire / raw): ${wireSize} / ${rawSize}`,
+  `Session bandwidth savings: ${totalRaw?(100*(1-totalWire/totalRaw)).toFixed(1):0}%`,
+  `Browser CRC: ${crcErrors}`,
+  `CRC packed / raw: ${packedCRC} / ${rawCRC}`,
+  `Invalid lengths / packed layouts / queue overflows: ${lengthErrors} / ${packedErrors} / ${overflows}`,
+  `Accepted packets: ${accepted}`,
+  `CRC failures per 1000 checked: ${((1000*crcErrors)/Math.max(1,accepted+crcErrors+packedErrors)).toFixed(1)}`,
+  `Automatic budget reductions: ${budgetReduced}`,
+  `Missing frames: ${missing}`,
+  `Discarded bytes: ${discarded}`,
+  `Arduino input CRC: ${u16(latest,38)}`,
+  `Arduino input gaps: ${u16(latest,40)}`,
+  `Missed ticks: ${u16(latest,42)}`,
+  `Simulation ticks (rolling): ${u16(latest,48)}`,
+  `Sonar raw / filtered cm: ${latest[114]===255?"invalid":latest[114]} / ${latest[115]===255?"invalid":latest[115]}`,
+  `Sonar consecutive invalid readings: ${latest[116]}`,
+  `Sonar active / phase / progress: ${!!(latest[117]&16)} / ${latest[117]&16?latest[47]&7:"-"} / ${latest[117]&16?latest[46]:"-"}`,
+  `Granny mode / floor / position: ${latest[12]} / ${latest[81]} / ${u16(latest,82)},${u16(latest,84)}`,
+  `Hidden / hide risk / QTE active: ${!!(latest[13]&2)} / ${!!(latest[117]&1)} / ${!!(latest[117]&2)}`,
+  `QTE armed / debounced input / IR raw: ${!!(latest[117]&4)} / ${!!(latest[117]&8)} / ${!!(latest[117]&64)}`,
+  `QTE hits / misses / phase (when active): ${latest[47]&7} / ${(latest[47]>>3)&3} / ${latest[46]}`,
+  `Lock active / knob (when active): ${!!(latest[117]&32)} / ${latest[46]}`,
+  `Middle button / sound event: ${!!(latest[13]&4)} / ${latest[15]}`,
+  `AI last tick: ${u16(latest,50)/1000} ms`,
+  `Input age: ${u16(latest,52)} ms`,
+  `Player step: ${u16(latest,54)}`,
+  `Simulation Hz: ${simHz}`,
+  `Cached frames: ${cachedFrames}`,
+  `Mean receive gap: ${gapCount?(gapSum/gapCount).toFixed(1):"0.0"} ms`,
+  `Receive gap bins (<20 / 20–40 / 40–60 / 60–80 / 80–120 / 120+ ms): ${Array.from(gapBins).join(" / ")}`,
+  `Receive gaps >=80 ms: ${gapBins[4]+gapBins[5]} / ${gapCount}`,
+  `Nonempty read batches / multi-packet batches / max packets per batch: ${readBatches} / ${multiPacketBatches} / ${maxBatchPackets}`,
+  `Empty reads / serial bytes / mean bytes per nonempty read: ${emptyReadBatches} / ${serialReadBytes} / ${(serialReadBytes/Math.max(1,readBatches)).toFixed(1)}`,
+  `Maximum receive gap: ${maxFrameGap.toFixed(1)} ms`
+ ].join("\n");
+}
+
+setInterval(updateUI,150);
+setInterval(()=>{
+ if(!connected||!received)return;
+ const errors=crcErrors+packedErrors+lengthErrors+missing;
+ const delta=errors-budgetErrors;budgetErrors=errors;
+ if(!autoBudget||performance.now()-budgetAt<2000)return;
+ if(delta>=3&&latest[95]>0){
+  const next=latest[95]>3?latest[95]/2:0;
+  command(14,next);budgetReduced++;budgetAt=performance.now();
+ }
+},1000);
+
+setInterval(()=>{
+ fps=frames;
+ frames=0;
+ const t=performance.now(), ticks=u16(latest,48);
+ if(received&&priorSim!==null)simHz=Math.round(((ticks-priorSim)&65535)*1000/(t-priorSimTime));
+ priorSim=received?ticks:null; priorSimTime=t;
+
+ if(received){
+  $("stats").innerHTML=
+   `${fps} FPS · ${latest[19]} rays<br>`+
+   `${(u32(latest,24)/1000).toFixed(1)} ms render<br>`+
+   `${u16(latest,36)} B free SRAM<br>`+
+   `RX CRC ${crcErrors} · Lost ${missing}<br>`+
+   `Input CRC ${u16(latest,38)}<br>`+
+   `Input gaps ${u16(latest,40)}<br>`+
+   `Missed ticks ${u16(latest,42)}<br>`+
+   `P: Copy diagnostics`;
+ }
+},1000);
+
+// Browser-only paint diagnostics; bounded error storage.
+function newPaintLog(){return {start:performance.now(),groups:{},errors:new Map(),overflow:0,max:0};}
+let paintSession=newPaintLog(), paintRecording=null;
+function observePaint(log,mode,outcome,elapsed,error){
+ const g=log.groups[mode]??(log.groups[mode]={ok:0,skip:0,error:0,max:0});
+ g[outcome]++;g.max=Math.max(g.max,elapsed);log.max=Math.max(log.max,elapsed);
+ if(error){const key=mode+' | '+error.name+' | '+error.message+' | '+error.stack;
+ let item=log.errors.get(key);const t=Math.round(performance.now()-log.start);
+ if(item){item.count++;item.last=t;}else if(log.errors.size<24){log.errors.set(key,{mode,count:1,first:t,last:t,message:error.name+': '+error.message,stack:String(error.stack||'').slice(0,1800)});}else log.overflow++;}
+}
+function paintReport(log){if(!log)return ['No paint observations'];const lines=[];
+ for(const [mode,g] of Object.entries(log.groups))lines.push(`${mode}: success=${g.ok} skipped=${g.skip} errors=${g.error} max=${g.max.toFixed(2)}ms`);
+ for(const e of log.errors.values())lines.push(`${e.mode}: ${e.message} | count=${e.count} first=${e.first}ms last=${e.last}ms`,e.stack);
+ if(log.overflow)lines.push(`Unstored error occurrences: ${log.overflow}`);return lines;}
+function animate(){
+ if(dirty){
+  const start=performance.now();paintCount++;dirty=false;
+  const mode=!received?'Disconnected':state===PLAY?(latest[56]?'Stairs':latest[8]===4?'Terrace':'Gameplay'):({0:'Menu',1:'Intro',2:'Day',4:'Caught',5:'Win',6:'Lose',7:'Settings',8:'Credits'}[state]||'Other');
+  let outcome='ok',error=null;
+  try{
+   if(received){
+    if(latest[44]===1){if(geometryValid)renderExterior();else outcome='skip';}
+    else if(state===PLAY){if(geometryValid)renderWorld();else outcome='skip';}
+    else{ctx.fillStyle="#000";ctx.fillRect(0,0,W,H);}
+   }else{ctx.fillStyle="#080c12";ctx.fillRect(0,0,W,H);}
+  }catch(e){outcome='error';error=e instanceof Error?e:new Error(String(e));paintErrors++;}
+  const elapsed=performance.now()-start;paintMax=Math.max(paintMax,elapsed);
+  observePaint(paintSession,mode,outcome,elapsed,error);
+  if(paintRecording&&paintRecording.active)observePaint(paintRecording,mode,outcome,elapsed,error);
+ }
+ requestAnimationFrame(animate);
+}
+
+// P0.5.2: passive observer only; no game commands or simulated input.
+let prof=null;
+const stat=()=>({n:0,sum:0,min:Infinity,max:0});
+function addStat(s,v){s.n++;s.sum+=v;s.min=Math.min(s.min,v);s.max=Math.max(s.max,v);}
+function showStat(s){return s.n?`${s.min.toFixed(3)} / ${(s.sum/s.n).toFixed(3)} / ${s.max.toFixed(3)} (n=${s.n})`:'not sampled';}
+function group(){return {n:0,short:0,cached:0,recasts:0,spriteOnly:0,compression:stat(),saved:stat(),render:stat(),primary:stat(),portal:stat(),uart:stat(),ai:stat(),gap:stat(),wire:stat(),sonar:0,invalid:0,raw:stat(),filtered:stat()};}
+function counters(){return [crcErrors,missing,discarded,lengthErrors,packedErrors,overflows,u16(latest,38),u16(latest,40),u16(latest,42)];}
+function profileStart(){if(!connected||!received||state!==PLAY){alert('Connect and enter gameplay first.');return;}prof={running:true,start:performance.now(),end:0,groups:{All:group()},events:[],dropped:0,key:'',last:0,frames:0,ticks:0,prevTick:u16(latest,48),base:counters(),endCounters:null,minRAM:Infinity,floors:new Set(),bins:[0,0,0,0,0,0],lastReport:'',trace:[],traceAt:0,traceKey:'',blocked:0,baseWrites:writeCount,basePaint:paintCount,baseErrors:paintErrors,baseWriteErrors:writeErrors};paintRecording=newPaintLog();paintRecording.active=true;paintMax=0;profileStatus.textContent='Recording';}
+function profileFrame(now,shortFrame){if(!prof?.running)return;const p=prof;if(latest[7]!==PLAY){profileStop(true);return;}const f=latest[117],hidden=!!(latest[13]&2),cached=!!(latest[13]&8),stairs=!!latest[56],fresh=!shortFrame,recast=!!(latest[13]&128);
+// Extended fields are absent in short packets. Do not classify them using stale flags.
+const labels=['All'];if(stairs)labels.push('Stairs');if(latest[12]===3)labels.push('Granny mode 3');if(latest[8]===4)labels.push('Terrace');if(latest[8]===2&&(latest[13]&64))labels.push('Courtyard');if(latest[12]===2)labels.push('Granny mode 2');if(latest[12]===1)labels.push('Granny mode 1');if(hidden)labels.push('Hidden');if(fresh){if(f&2)labels.push('Hiding QTE');if(f&16)labels.push('Ultrasonic');if(f&32)labels.push('Rotary lock');if(!stairs&&!hidden&&!latest[12]&&!(f&50))labels.push('Exploration');}
+const gap=p.last?now-p.last:null;p.last=now;p.frames++;p.ticks+=(u16(latest,48)-p.prevTick)&65535;p.prevTick=u16(latest,48);p.floors.add(latest[8]);p.minRAM=Math.min(p.minRAM,u16(latest,36));if(gap!==null)p.bins[gap<20?0:gap<40?1:gap<60?2:gap<80?3:gap<120?4:5]++;
+for(const name of labels){const g=p.groups[name]??(p.groups[name]=group());g.n++;g.short+=+shortFrame;g.cached+=+cached;g.recasts+=+recast;g.spriteOnly+=+(!cached&&!recast);addStat(g.wire,wireSize);if(gap!==null)addStat(g.gap,gap);if(!cached)addStat(g.render,u32(latest,24)/1000);addStat(g.ai,u16(latest,50)/1000);if(fresh){addStat(g.uart,u16(latest,100)/1000);if(!cached){addStat(g.compression,u16(latest,110)/1000);addStat(g.saved,u16(latest,112));}if(recast){addStat(g.primary,u16(latest,96)/1000);if(latest[94])addStat(g.portal,u16(latest,98)/1000);}if(f&16){g.sonar++;g.invalid+=+(latest[114]===255);if(latest[114]!==255)addStat(g.raw,latest[114]);if(latest[115]!==255)addStat(g.filtered,latest[115]);}}}
+if(fresh){const key=[latest[8],latest[12],latest[14],latest[15],latest[56],hidden,f&51,latest[47]].join('/');if(key!==p.key){p.key=key;if(p.events.length<1000)p.events.push(`${Math.round(now-p.start)}ms floor=${latest[8]} pos=${u16(latest,28)},${u16(latest,30)} mode=${latest[12]} msg=${latest[14]} sound=${latest[15]} stairs=${stairs} hidden=${hidden} flags=${f} sonar=${latest[114]}/${latest[115]} progress=${latest[46]} phase=${latest[47]} render=${u32(latest,24)/1000}ms`);else p.dropped++;}}
+const echo=latest[57]>>1, step=u16(latest,54), tk=[latest[8],latest[56],echo,geometryValid,!!document.pointerLockElement].join('/');
+if((echo&15)&&!step&&!hidden)p.blocked++;
+if(tk!==p.traceKey||now-p.traceAt>=1000){p.traceKey=tk;p.traceAt=now;p.trace.push(`${Math.round(now-p.start)}ms floor=${latest[8]} stair=${latest[56]-1} stairPos=${u16(latest,66)} pos=${u16(latest,28)},${u16(latest,30)} dir=${u16(latest,32)<<16>>16},${u16(latest,34)<<16>>16} keys=${inputMask()} sent=${sentMask} echo=${echo} mouseSent=${sentMouse} step=${step} age=${u16(latest,52)} cached=${+cached} recast=${+recast} geometry=${+geometryValid} focus=${+document.hasFocus()} pointer=${+(document.pointerLockElement===canvas)} writes=${writeCount-p.baseWrites} paints=${paintCount-p.basePaint}`);if(p.trace.length>240)p.trace.shift();}
+p.end=now;p.endCounters=counters();if(!p.reportAt||now-p.reportAt>=1000){p.reportAt=now;p.lastReport=diagnosticReport();}}
+function profileStop(auto=false){if(prof?.running){prof.running=false;profileStatus.textContent=auto?'Gameplay ended; paint recording continues':'Stopped';}if(!auto&&paintRecording){paintRecording.active=false;profileStatus.textContent='Stopped';}}
+function profileReport(full){if(!prof)return 'No recording yet.';const p=prof,t=Math.max(0,(p.end-p.start)/1000), names=['Browser CRC','Missing frames','Discarded bytes','Invalid lengths','Packed layout errors','Queue overflows','Arduino input CRC','Arduino input gaps','Missed ticks'];const lines=['DUINOEMBER P0.5.2 | 3D table prototype',`Duration ${t.toFixed(2)}s | packets ${p.frames} | packet rate ${t?(p.frames/t).toFixed(2):0}/s | simulation ${t?(p.ticks/t).toFixed(2):0}Hz`,`Floors: ${[...p.floors].sort().join(', ')} | minimum sampled SRAM: ${p.frames?p.minRAM:'n/a'} B`,`Receive gap bins <20/20-40/40-60/60-80/80-120/120+ ms: ${p.bins.join('/')}`];if(p.endCounters)names.forEach((n,i)=>lines.push(`${n}: ${i>=6?(p.endCounters[i]-p.base[i])&65535:p.endCounters[i]-p.base[i]}`));lines.push('Timings: min / mean / max in ms. Primary/portal sampled only on firmware-marked recasts; compression samples on noncached full packets; UART is previous packet, not CPU-only. Short packets excluded from extended stats. Groups overlap. Sonar counts are packet observations, not independent echoes.');for(const [name,g] of Object.entries(p.groups)){lines.push(`\n${name}: ${g.n} packets, ${g.short} short, ${g.cached} cached, ${g.recasts} recasts, ${g.spriteOnly} sprite-only`,`Compression ${showStat(g.compression)} | saved bytes ${showStat(g.saved)}`,`Render ${showStat(g.render)} | primary ${showStat(g.primary)} | portal ${showStat(g.portal)}`,`UART ${showStat(g.uart)} | AI ${showStat(g.ai)} | receive gap ${showStat(g.gap)} | wire bytes ${showStat(g.wire)}`);if(g.sonar)lines.push(`Sonar active observations ${g.sonar}, invalid raw ${g.invalid}, raw cm ${showStat(g.raw)}, filtered cm ${showStat(g.filtered)}`);}lines.push(`Event records ${p.events.length}, dropped ${p.dropped}`);lines.push(`Movement held with zero last-tick step (packet observations): ${p.blocked}`,`Browser writes ${writeCount-p.baseWrites}, write errors ${writeErrors-p.baseWriteErrors}, paint attempts ${paintCount-p.basePaint}, paint errors ${paintErrors-p.baseErrors}, max paint callback ${paintMax.toFixed(2)}ms`);lines.push('\nPAINT DIAGNOSTICS (recording; includes post-game until Stop)',...paintReport(paintRecording),'\nPAINT DIAGNOSTICS (page lifetime)',...paintReport(paintSession));if(full)lines.push('\nMOVEMENT TRACE (last 240 samples)',...p.trace);if(full)lines.push('\nEVENTS',...p.events,'\nLAST SESSION DIAGNOSTICS (cumulative, not recording-only)',p.lastReport);return lines.join('\n');}
+async function profileCopy(full){const data=profileReport(full);let box=document.getElementById('profileText');if(!box){box=document.createElement('textarea');box.id='profileText';box.style.cssText='position:fixed;z-index:10000;top:10%;left:5%;width:90%;height:65%;background:#111;color:white';document.body.appendChild(box);box.ondblclick=()=>box.remove();}box.value=data;box.focus();box.select();try{await navigator.clipboard.writeText(data);profileStatus.textContent='Copied (double-click report to close)';}catch(e){profileStatus.textContent='Select and copy manually';}}
+const profilePanel=document.createElement('div');profilePanel.style.cssText='position:fixed;bottom:8px;left:8px;z-index:9999;background:#151515;color:white;padding:8px;font:12px monospace;display:flex;gap:6px;flex-wrap:wrap';const profileStatus=document.createElement('span');profileStatus.textContent='P0.5.2 Ready';for(const [label,fn] of [['Record manual',profileStart],['Stop',()=>profileStop()],['Copy Summary',()=>profileCopy(false)],['Copy Full Report',()=>profileCopy(true)]]){const b=document.createElement('button');b.textContent=label;b.onclick=fn;profilePanel.appendChild(b);}profilePanel.appendChild(profileStatus);document.body.appendChild(profilePanel);
+
+updateUI();
+animate();
+</script>
+</body>
+</html>
